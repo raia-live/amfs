@@ -49,7 +49,8 @@ def test_npm_checks_the_token_on_every_run_and_fails_when_the_publish_does(workf
     step = _step((WORKFLOWS / workflow).read_text(encoding="utf-8"), "Publish to npm")
     assert "set -euo pipefail" in step
     # The token is asked about before anything else, published version or not.
-    order = [step.index(part) for part in ("npm whoami", "registry.npmjs.org", "npm publish --access public")]
+    parts = ("npm whoami", "registry.npmjs.org", "npm publish --access public")
+    order = [step.index(part) for part in parts]
     assert order == sorted(order)
     assert '[ "$CODE" = "200" ]' in step and '[ "$CODE" = "404" ]' in step
     assert step.count("exit 1") == 3
