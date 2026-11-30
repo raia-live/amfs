@@ -2,9 +2,9 @@ name: Auto-publish on version bump
 
 # Publishes to PyPI/npm automatically when a package manifest changes on main —
 # so "bump version + merge" is enough, no manual `v*` tag required. Publishing is
-# idempotent: `uv publish --check-url` and `npm publish` skip versions that are
-# already published, so only newly-bumped packages are released. Unchanged
-# packages (and re-runs) are safe no-ops.
+# idempotent: a version that is already on PyPI or npm is skipped, so only
+# newly-bumped packages are released and a re-run is a safe no-op. A version
+# that is not there and cannot be published fails the run.
 #
 # `release.yml` (tag-triggered) is kept for explicit tagged releases; the two do
 # not overlap (this runs on branch pushes, that runs on tags).
@@ -49,9 +49,53 @@ jobs:
           UV_PUBLISH_TOKEN: ${{ secrets.PYPI_TOKEN }}
         run: |
           source .venv/bin/activate
+          # A file that is on PyPI is left alone; one that is not is
+          # published, and a publish that fails fails this job. Every publish
+          # used to end in an echo of "Skipping", which printed the same line
+          # for "already published" and for "the token is dead", and the run
+          # stayed green either way.
+          failed=""
           for pkg in packages/core packages/adapters/filesystem packages/adapters/postgres packages/adapters/s3 packages/adapters/http packages/http-server packages/sdk-python packages/cli packages/mcp-server packages/integrations/strands; do
-            uv publish --check-url https://pypi.org/simple/ $pkg/dist/* || echo "Skipping $pkg (already published or error)"
+            meta=$(python -c 'import sys, tomllib; p = tomllib.load(open(sys.argv[1], "rb"))["project"]; print(p["name"], p["version"])' "$pkg/pyproject.toml")
+            name="${meta%% *}"; version="${meta##* }"
+            code=$(curl -s --retry 3 -o /tmp/on-pypi.json -w "%{http_code}" "https://pypi.org/pypi/${name}/${version}/json" || true)
+            if [ "$code" = "200" ]; then
+              there=$(python -c 'import json, sys; print("\n".join(f["filename"] for f in json.load(open(sys.argv[1]))["urls"]))' /tmp/on-pypi.json)
+            elif [ "$code" = "404" ]; then
+              there=""
+            else
+              echo "::error::PyPI answered HTTP $code for $name $version, which says neither that it is there nor that it is not."
+              failed="$failed $name"
+              continue
+            fi
+            # File by file, not version by version: the first file uploaded
+            # creates the version, so a publish that died after the sdist
+            # would otherwise look finished and the wheel would never be sent.
+            built=0; to_send=()
+            for file in "$pkg"/dist/*; do
+              [ -f "$file" ] || continue
+              built=$((built + 1))
+              if ! printf '%s\n' "$there" | grep -qxF "$(basename "$file")"; then
+                to_send+=("$file")
+              fi
+            done
+            if [ "$built" -eq 0 ]; then
+              echo "::error::Nothing was built for $name $version."
+              failed="$failed $name"
+            elif [ "${#to_send[@]}" -eq 0 ]; then
+              echo "$name $version is already on PyPI."
+            else
+              echo "Publishing $name $version: ${to_send[*]##*/}"
+              if ! uv publish --check-url https://pypi.org/simple/ "${to_send[@]}"; then
+                echo "::error::$name $version was not published."
+                failed="$failed $name"
+              fi
+            fi
           done
+          if [ -n "$failed" ]; then
+            echo "::error::Not published:$failed. Run this again once the cause is fixed; what is already on PyPI is skipped."
+            exit 1
+          fi
 
   publish-npm:
     runs-on: ubuntu-latest
@@ -74,4 +118,30 @@ jobs:
         working-directory: packages/sdk-typescript
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public || echo "Skipping npm publish (already published or error)"
+        run: |
+          set -euo pipefail
+          # The same rule as PyPI above. From May to November 2026 the token
+          # was dead, every publish answered 404, the echo of "Skipping" kept
+          # the run green, and npm stayed on 0.3.2 while main went to 0.4.5.
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::error::The repository has no NPM_TOKEN secret."
+            exit 1
+          fi
+          # Asked on every run, so a token that expired is seen at the next
+          # version bump of any package and not at the next SDK release.
+          if ! npm whoami > /dev/null; then
+            echo "::error::npm does not accept NPM_TOKEN: it has expired or was revoked. Replace the secret with a token that can publish to the package's scope without a one-time password."
+            exit 1
+          fi
+          CODE=$(curl -s --retry 3 -o /dev/null -w "%{http_code}" "https://registry.npmjs.org/${NAME/\//%2f}/${VERSION}" || true)
+          if [ "$CODE" = "200" ]; then
+            echo "$NAME $VERSION is already on npm."
+          elif [ "$CODE" = "404" ]; then
+            echo "Publishing $NAME $VERSION"
+            npm publish --access public
+          else
+            echo "::error::npm answered HTTP $CODE for $NAME $VERSION, which says neither that it is there nor that it is not."
+            exit 1
+          fi
