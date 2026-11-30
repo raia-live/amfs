@@ -49,7 +49,7 @@ jobs:
           UV_PUBLISH_TOKEN: ${{ secrets.PYPI_TOKEN }}
         run: |
           source .venv/bin/activate
-          # A version that is on PyPI is left alone; one that is not is
+          # A file that is on PyPI is left alone; one that is not is
           # published, and a publish that fails fails this job. Every publish
           # used to end in an echo of "Skipping", which printed the same line
           # for "already published" and for "the token is dead", and the run
@@ -58,18 +58,38 @@ jobs:
           for pkg in packages/core packages/adapters/filesystem packages/adapters/postgres packages/adapters/s3 packages/adapters/http packages/http-server packages/sdk-python packages/cli packages/mcp-server packages/integrations/strands; do
             meta=$(python -c 'import sys, tomllib; p = tomllib.load(open(sys.argv[1], "rb"))["project"]; print(p["name"], p["version"])' "$pkg/pyproject.toml")
             name="${meta%% *}"; version="${meta##* }"
-            code=$(curl -s --retry 3 -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/${name}/${version}/json" || true)
+            code=$(curl -s --retry 3 -o /tmp/on-pypi.json -w "%{http_code}" "https://pypi.org/pypi/${name}/${version}/json" || true)
             if [ "$code" = "200" ]; then
-              echo "$name $version is already on PyPI."
+              there=$(python -c 'import json, sys; print("\n".join(f["filename"] for f in json.load(open(sys.argv[1]))["urls"]))' /tmp/on-pypi.json)
             elif [ "$code" = "404" ]; then
-              echo "Publishing $name $version"
-              if ! uv publish --check-url https://pypi.org/simple/ "$pkg"/dist/*; then
-                echo "::error::$name $version was not published."
-                failed="$failed $name"
-              fi
+              there=""
             else
               echo "::error::PyPI answered HTTP $code for $name $version, which says neither that it is there nor that it is not."
               failed="$failed $name"
+              continue
+            fi
+            # File by file, not version by version: the first file uploaded
+            # creates the version, so a publish that died after the sdist
+            # would otherwise look finished and the wheel would never be sent.
+            built=0; to_send=()
+            for file in "$pkg"/dist/*; do
+              [ -f "$file" ] || continue
+              built=$((built + 1))
+              if ! printf '%s\n' "$there" | grep -qxF "$(basename "$file")"; then
+                to_send+=("$file")
+              fi
+            done
+            if [ "$built" -eq 0 ]; then
+              echo "::error::Nothing was built for $name $version."
+              failed="$failed $name"
+            elif [ "${#to_send[@]}" -eq 0 ]; then
+              echo "$name $version is already on PyPI."
+            else
+              echo "Publishing $name $version: ${to_send[*]##*/}"
+              if ! uv publish --check-url https://pypi.org/simple/ "${to_send[@]}"; then
+                echo "::error::$name $version was not published."
+                failed="$failed $name"
+              fi
             fi
           done
           if [ -n "$failed" ]; then
